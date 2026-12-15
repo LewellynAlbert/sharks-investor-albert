@@ -36,7 +36,12 @@ pitch = st.text_area("Your pitch", value=SAMPLE, height=240)
 
 if st.button("Face the Sharks 🦈", type="primary"):
     with st.spinner("The panel is deliberating…"):
-        result = run_panel(pitch)
+        try:
+            result = run_panel(pitch)
+        except Exception as e:  # Streamlit Cloud redacts errors; show the real one
+            st.error(f"{type(e).__name__}: {e}")
+            st.caption(f"Model in use: {os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')}")
+            st.stop()
 
     st.subheader("The verdicts")
     for v in result["final"]:
