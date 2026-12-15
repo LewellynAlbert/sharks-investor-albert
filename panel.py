@@ -12,9 +12,11 @@ Needs a free Groq API key as GROQ_API_KEY (see .env.example).
 from __future__ import annotations
 
 import os
+import time
 from typing import List, TypedDict
 
 from dotenv import load_dotenv, find_dotenv
+import groq
 from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, END
 
@@ -34,7 +36,11 @@ MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # a long run; the Groq SDK honours the retry-after header, so raising this simply
 # waits out the window instead of failing the whole run.
 def _llm(temperature: float = 0.4) -> ChatGroq:
-    return ChatGroq(model=MODEL, temperature=temperature, max_retries=8)
+    # reasoning_effort="low" + a generous max_tokens: gpt-oss spends tokens "thinking" before
+    # it writes the JSON; if they run out, Groq returns json_validate_failed with an
+    # EMPTY failed_generation (the error seen on the 20B model).
+    return ChatGroq(model=MODEL, temperature=temperature, max_retries=8,
+                    reasoning_effort="low", max_tokens=2048)
 
 
 class State(TypedDict):
@@ -52,6 +58,22 @@ def _format(verdicts: List[Verdict]) -> str:
     return "\n".join(lines)
 
 
+STRUCTURED_ATTEMPTS = 3
+
+
+def _invoke_verdict(prompt: str) -> Verdict:
+    """Call the model for a structured Verdict, retrying the intermittent
+    json_validate_failed 400 (empty generation) a couple of times before giving up."""
+    chain = _llm().with_structured_output(Verdict, method="json_schema", strict=True)
+    for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
+        try:
+            return chain.invoke(prompt)
+        except groq.BadRequestError:
+            if attempt == STRUCTURED_ATTEMPTS:
+                raise
+            time.sleep(attempt)  # brief backoff: 1s, 2s
+
+
 def _evaluate(shark, pitch: str, others: str = "") -> Verdict:
     prompt = (
         shark.system
@@ -67,8 +89,7 @@ def _evaluate(shark, pitch: str, others: str = "") -> Verdict:
     # argument and this panel's 6 calls per run start failing intermittently
     # (tool_use_failed without the method, json_validate_failed without strict).
     # Strict mode only exists on openai/gpt-oss-* models.
-    verdict = _llm().with_structured_output(
-        Verdict, method="json_schema", strict=True).invoke(prompt)
+    verdict = _invoke_verdict(prompt)
     verdict.shark = shark.name  # enforce correct attribution
     return verdict
 
