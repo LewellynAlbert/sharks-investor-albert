@@ -26,6 +26,12 @@ with open(os.path.join(HERE, "sample_pitch.txt"), "r", encoding="utf-8") as f:
     SAMPLE = f.read()
 
 st.set_page_config(page_title="Pitch to the AI Sharks", page_icon="🦈", layout="centered")
+# The "Press Enter to submit form" hint overlaps typed text in the narrow sidebar.
+st.markdown(
+    "<style>[data-testid='InputInstructions'] {display: none;}</style>",
+    unsafe_allow_html=True,
+)
+
 st.title("🦈 Pitch to the AI Sharks")
 st.caption("Pitch your startup to a panel of AI investors. They judge it, argue, and make offers.")
 custom_names: set[str] = {s.name for s in load_custom_sharks()}
