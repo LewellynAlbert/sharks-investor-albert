@@ -29,7 +29,7 @@ from sharks import SHARKS, HOST
 load_dotenv(find_dotenv(usecwd=True))
 
 # The same model as Weeks 1, 2 and 4 — one model across the whole course.
-MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+MODEL = os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b"  # empty or unset -> default
 
 
 # Fallback chain. If a backend's quota is used up (HTTP 429) the app moves to the next one:
