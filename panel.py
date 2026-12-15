@@ -73,19 +73,6 @@ def _evaluate(shark, pitch: str, others: str = "") -> Verdict:
     return verdict
 
 
-def _panel(state: State) -> dict:
-    return {"round1": [_evaluate(s, state["pitch"]) for s in SHARKS]}
-
-
-def _debate(state: State) -> dict:
-    # Each shark reacts to the OTHER sharks' round-1 takes — never its own, so it
-    # isn't arguing with itself.
-    return {"final": [
-        _evaluate(s, state["pitch"], _format([v for v in state["round1"] if v.shark != s.name]))
-        for s in SHARKS
-    ]}
-
-
 def _host(state: State) -> dict:
     prompt = (HOST + "\n\nThe pitch:\n" + state["pitch"]
               + "\n\nThe panel's final verdicts:\n" + _format(state["final"])
@@ -93,7 +80,19 @@ def _host(state: State) -> dict:
     return {"summary": _llm(0.5).invoke(prompt).content}
 
 
-def build_panel():
+def build_panel(sharks=None):
+    sharks = list(sharks or SHARKS)
+
+    def _panel(state: State) -> dict:
+        return {"round1": [_evaluate(s, state["pitch"]) for s in sharks]}
+
+    def _debate(state: State) -> dict:
+        # Each shark reacts to the OTHER sharks' round-1 takes, never its own.
+        return {"final": [
+            _evaluate(s, state["pitch"], _format([v for v in state["round1"] if v.shark != s.name]))
+            for s in sharks
+        ]}
+
     g = StateGraph(State)
     g.add_node("panel", _panel)
     g.add_node("debate", _debate)
@@ -105,6 +104,6 @@ def build_panel():
     return g.compile()
 
 
-def run_panel(pitch: str) -> dict:
+def run_panel(pitch: str, sharks=None) -> dict:
     """Run the full panel and return {'final': [Verdict...], 'summary': str, ...}."""
-    return build_panel().invoke({"pitch": pitch})
+    return build_panel(sharks).invoke({"pitch": pitch})

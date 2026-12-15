@@ -16,8 +16,10 @@ for _k in ("GROQ_API_KEY", "GROQ_MODEL"):
     except Exception:  # no secrets file locally: fall back to .env
         pass
 
+from guardrails import validate_pitch
 from panel import run_panel
-from sharks import SHARKS
+from sharks import (MAX_SHARKS, add_custom_shark, all_sharks, load_custom_sharks,
+                    remove_custom_shark)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "sample_pitch.txt"), "r", encoding="utf-8") as f:
@@ -26,18 +28,41 @@ with open(os.path.join(HERE, "sample_pitch.txt"), "r", encoding="utf-8") as f:
 st.set_page_config(page_title="Pitch to the AI Sharks", page_icon="🦈", layout="centered")
 st.title("🦈 Pitch to the AI Sharks")
 st.caption("Pitch your startup to a panel of AI investors. They judge it, argue, and make offers.")
+custom_names: set[str] = {s.name for s in load_custom_sharks()}
 
 with st.sidebar:
     st.subheader("The panel")
-    for s in SHARKS:
-        st.markdown(f"**{s.name}** — {s.title}")
+    for s in all_sharks():
+        left, right = st.columns([5, 1])
+        left.markdown(f"**{s.name}** — {s.title}")
+        if s.name in custom_names and right.button("✕", key=f"rm_{s.name}", help=f"Remove {s.name}"):
+            remove_custom_shark(s.name)
+            st.rerun()
+
+    with st.expander("➕ Add a shark"):
+        with st.form("add_shark", clear_on_submit=True):
+            new_name = st.text_input("Name", max_chars=30)
+            new_title = st.text_input("Title", placeholder="The Impact Shark", max_chars=40)
+            new_persona = st.text_area(
+                "Persona", max_chars=600,
+                placeholder="How does this shark judge a startup? What do they care about and how do they speak?")
+            if st.form_submit_button("Add to panel"):
+                try:
+                    add_custom_shark(new_name, new_title, new_persona)
+                    st.rerun()
+                except ValueError as err:
+                    st.error(str(err))
 
 pitch = st.text_area("Your pitch", value=SAMPLE, height=240)
 
 if st.button("Face the Sharks 🦈", type="primary"):
+    ok, reason = validate_pitch(pitch)
+    if not ok:
+        st.warning(f"⚠️ {reason}")
+        st.stop()
     with st.spinner("The panel is deliberating…"):
         try:
-            result = run_panel(pitch)
+            result = run_panel(pitch, all_sharks())
         except Exception as e:  # Streamlit Cloud redacts errors; show the real one
             st.error(f"{type(e).__name__}: {e}")
             st.caption(f"Model in use: {os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')}")
