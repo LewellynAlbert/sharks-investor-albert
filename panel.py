@@ -11,6 +11,7 @@ Needs a free Groq API key as GROQ_API_KEY (see .env.example).
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import List, TypedDict
@@ -61,14 +62,33 @@ def _format(verdicts: List[Verdict]) -> str:
 STRUCTURED_ATTEMPTS = 3
 
 
+def _recover_verdict(err: groq.BadRequestError):
+    """gpt-oss sometimes emits a complete Verdict plus a stray character (e.g. an extra
+    '}'), which Groq rejects as json_validate_failed. The rejected text comes back in
+    the error as failed_generation, so parse the first JSON object out of it."""
+    body = err.body if isinstance(err.body, dict) else {}
+    text = (body.get("error", body) or {}).get("failed_generation") or ""
+    start = text.find("{")
+    if start < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        return Verdict.model_validate(obj)
+    except (ValueError, TypeError):
+        return None
+
+
 def _invoke_verdict(prompt: str) -> Verdict:
-    """Call the model for a structured Verdict, retrying the intermittent
-    json_validate_failed 400 (empty generation) a couple of times before giving up."""
+    """Call the model for a structured Verdict. On the intermittent json_validate_failed
+    400, first try to recover the verdict from the rejected text, then retry."""
     chain = _llm().with_structured_output(Verdict, method="json_schema", strict=True)
     for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
         try:
             return chain.invoke(prompt)
-        except groq.BadRequestError:
+        except groq.BadRequestError as err:
+            recovered = _recover_verdict(err)
+            if recovered is not None:
+                return recovered
             if attempt == STRUCTURED_ATTEMPTS:
                 raise
             time.sleep(attempt)  # brief backoff: 1s, 2s
