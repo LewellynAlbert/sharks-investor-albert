@@ -17,7 +17,7 @@ for _k in ("GROQ_API_KEY", "GROQ_MODEL"):
         pass
 
 from guardrails import validate_pitch
-from panel import run_panel
+from panel import QuotaExhaustedError, run_panel
 from sharks import (MAX_SHARKS, add_custom_shark, all_sharks, load_custom_sharks,
                     remove_custom_shark)
 
@@ -69,6 +69,9 @@ if st.button("Face the Sharks 🦈", type="primary"):
     with st.spinner("The panel is deliberating…"):
         try:
             result = run_panel(pitch, all_sharks())
+        except QuotaExhaustedError as e:
+            st.warning(f"⏳ {e} Your pitch is still saved above.")
+            st.stop()
         except Exception as e:  # Streamlit Cloud redacts errors; show the real one
             st.error(f"{type(e).__name__}: {e}")
             st.caption(f"Model in use: {os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')}")

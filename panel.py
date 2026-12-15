@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import List, TypedDict
 
@@ -30,18 +31,47 @@ load_dotenv(find_dotenv(usecwd=True))
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
-# max_retries: the free Groq tier allows 8000 tokens per MINUTE, and this agent's
-# context grows with every tool call — by the later steps a single request is ~4k,
-# so two of them inside one minute trips the limit on a single run, with nobody
-# else on your key. langchain-groq defaults to 2 retries, which is not enough for
-# a long run; the Groq SDK honours the retry-after header, so raising this simply
-# waits out the window instead of failing the whole run.
-def _llm(temperature: float = 0.4) -> ChatGroq:
+# Fallback chain: if the primary model's daily quota is used up (HTTP 429), the app
+# switches to the next model, which has its own separate quota on Groq.
+FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+MODELS = tuple(dict.fromkeys([MODEL, *FALLBACK_MODELS]))  # ordered, de-duplicated
+COOLDOWN_SECONDS = 600  # skip a rate-limited model for 10 min instead of re-hitting it
+_cooldown_until: dict[str, float] = {}
+
+
+class QuotaExhaustedError(Exception):
+    """Every model in MODELS is rate-limited. The message is safe to show to users."""
+
+
+def _retry_hint(err: groq.RateLimitError) -> str:
+    m = re.search(r"try again in ([0-9hms.]+)", str(err))
+    return f" Please try again in about {m.group(1)}." if m else " Please try again later."
+
+
+# max_retries: the Groq SDK honours retry-after for short waits (per-minute limits), so a
+# few retries ride those out. A daily-quota 429 has a retry-after of many minutes; the SDK
+# raises it straight away and _with_fallback moves on to the next model.
+def _llm(temperature: float = 0.4, model: str | None = None) -> ChatGroq:
     # reasoning_effort="low" + a generous max_tokens: gpt-oss spends tokens "thinking" before
     # it writes the JSON; if they run out, Groq returns json_validate_failed with an
-    # EMPTY failed_generation (the error seen on the 20B model).
-    return ChatGroq(model=MODEL, temperature=temperature, max_retries=8,
+    # EMPTY failed_generation.
+    return ChatGroq(model=model or MODEL, temperature=temperature, max_retries=4,
                     reasoning_effort="low", max_tokens=2048)
+
+
+def _with_fallback(call):
+    """Run call(model) on each model in turn, skipping ones that are rate-limited."""
+    last_err = None
+    for model in MODELS:
+        if _cooldown_until.get(model, 0) > time.time():
+            continue
+        try:
+            return call(model)
+        except groq.RateLimitError as err:
+            _cooldown_until[model] = time.time() + COOLDOWN_SECONDS
+            last_err = err
+    hint = _retry_hint(last_err) if last_err else " Please try again later."
+    raise QuotaExhaustedError("The AI service's daily request limit has been reached." + hint) from last_err
 
 
 class State(TypedDict):
@@ -80,18 +110,21 @@ def _recover_verdict(err: groq.BadRequestError):
 
 def _invoke_verdict(prompt: str) -> Verdict:
     """Call the model for a structured Verdict. On the intermittent json_validate_failed
-    400, first try to recover the verdict from the rejected text, then retry."""
-    chain = _llm().with_structured_output(Verdict, method="json_schema", strict=True)
-    for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
-        try:
-            return chain.invoke(prompt)
-        except groq.BadRequestError as err:
-            recovered = _recover_verdict(err)
-            if recovered is not None:
-                return recovered
-            if attempt == STRUCTURED_ATTEMPTS:
-                raise
-            time.sleep(attempt)  # brief backoff: 1s, 2s
+    400, first try to recover the verdict from the rejected text, then retry. A 429 on one
+    model falls through to the next model (see _with_fallback)."""
+    def call(model: str) -> Verdict:
+        chain = _llm(model=model).with_structured_output(Verdict, method="json_schema", strict=True)
+        for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
+            try:
+                return chain.invoke(prompt)
+            except groq.BadRequestError as err:
+                recovered = _recover_verdict(err)
+                if recovered is not None:
+                    return recovered
+                if attempt == STRUCTURED_ATTEMPTS:
+                    raise
+                time.sleep(attempt)  # brief backoff: 1s, 2s
+    return _with_fallback(call)
 
 
 def _evaluate(shark, pitch: str, others: str = "") -> Verdict:
@@ -118,7 +151,7 @@ def _host(state: State) -> dict:
     prompt = (HOST + "\n\nThe pitch:\n" + state["pitch"]
               + "\n\nThe panel's final verdicts:\n" + _format(state["final"])
               + "\n\nGive your wrap-up.")
-    return {"summary": _llm(0.5).invoke(prompt).content}
+    return {"summary": _with_fallback(lambda m: _llm(0.5, m).invoke(prompt).content)}
 
 
 def build_panel(sharks=None):
