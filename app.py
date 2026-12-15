@@ -7,6 +7,15 @@ import os
 
 import streamlit as st
 
+# On Streamlit Cloud there is no .env; copy keys from st.secrets into the
+# environment BEFORE importing panel (it reads GROQ_MODEL at import time).
+for _k in ("GROQ_API_KEY", "GROQ_MODEL"):
+    try:
+        if _k in st.secrets and not os.getenv(_k):
+            os.environ[_k] = str(st.secrets[_k])
+    except Exception:  # no secrets file locally: fall back to .env
+        pass
+
 from panel import run_panel
 from sharks import SHARKS
 
