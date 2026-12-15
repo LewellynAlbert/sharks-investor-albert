@@ -41,11 +41,11 @@ with st.sidebar:
 
     with st.expander("➕ Add a shark"):
         with st.form("add_shark", clear_on_submit=True):
-            new_name = st.text_input("Name", max_chars=30)
-            new_title = st.text_input("Title", placeholder="The Impact Shark", max_chars=40)
+            new_name = st.text_input("Name", placeholder="e.g. Meera")
+            new_title = st.text_input("Title", placeholder="e.g. The Impact Shark")
             new_persona = st.text_area(
                 "Persona", max_chars=600,
-                placeholder="How does this shark judge a startup? What do they care about and how do they speak?")
+                placeholder="e.g. Judges startups on social and environmental impact. Warm but demanding; asks for proof of real-world results.")
             if st.form_submit_button("Add to panel"):
                 try:
                     add_custom_shark(new_name, new_title, new_persona)
