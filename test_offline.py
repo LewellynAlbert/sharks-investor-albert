@@ -11,6 +11,7 @@ from guardrails import validate_pitch, validate_shark
 import groq
 import httpx
 import panel
+import cerebras_client
 from panel import _format, _with_fallback, QuotaExhaustedError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -54,38 +55,77 @@ def main():
     check("validate_shark rejects duplicate name", not validate_shark("nikhil", "The Impact Shark", good, names)[0])
     check("validate_shark rejects short persona", not validate_shark("Meera", "The Impact Shark", "too short", names)[0])
 
-    # --- model fallback on daily-quota 429s (simulated, no API calls) ---
+    # --- backend fallback on daily-quota 429s (simulated, no API calls) ---
     def rate_limit(msg="Limit 100, Used 100. Please try again in 14m24s."):
         r = httpx.Response(429, request=httpx.Request("POST", "http://x"))
         return groq.RateLimitError(msg, response=r, body=None)
 
+    real_model = panel.MODEL
+    panel.MODEL = "openai/gpt-oss-20b"  # pin: the default depends on the GROQ_MODEL env var
+    os.environ.pop("CEREBRAS_API_KEY", None)
+    check("no Cerebras backend without a key", [b[0] for b in panel._backends()] == ["groq", "groq"])
+    os.environ["CEREBRAS_API_KEY"] = "test-key"
+    chain = panel._backends()
+    check("Cerebras is second in the chain when configured", chain[1] == ("cerebras", cerebras_client.MODEL))
+
     panel._cooldown_until.clear()
     tried = []
 
-    def first_limited(model):
-        tried.append(model)
-        if model == panel.MODELS[0]:
+    def groq_limited(provider, model):
+        tried.append(provider)
+        if provider == "groq":
             raise rate_limit()
         return "ok"
 
-    check("falls back to the next model on 429", _with_fallback(first_limited) == "ok" and len(tried) == 2)
+    check("falls back to Cerebras on a Groq 429", _with_fallback(groq_limited) == "ok" and tried == ["groq", "cerebras"])
     tried.clear()
-    _with_fallback(first_limited)
-    check("rate-limited model is skipped during cooldown", tried == [panel.MODELS[1]])
+    _with_fallback(groq_limited)
+    check("rate-limited backend is skipped during cooldown", tried == ["cerebras"])
 
     panel._cooldown_until.clear()
 
-    def all_limited(model):
-        raise rate_limit()
+    def cerebras_429(provider, model):
+        raise cerebras_client.CerebrasRateLimitError("too many requests, try again in 5m")
 
     try:
-        _with_fallback(all_limited)
+        _with_fallback(cerebras_429)
         raised = None
     except QuotaExhaustedError as e:
         raised = str(e)
-    check("friendly error when every model is limited", raised is not None and "daily request limit" in raised)
-    check("friendly error includes the retry time", "14m24s" in raised)
+    check("friendly error when every backend is limited", raised is not None and "daily request limit" in raised)
+    check("friendly error includes the retry time", "5m" in raised)
+
     panel._cooldown_until.clear()
+    calls = []
+
+    def cerebras_broken(provider, model):
+        calls.append(provider)
+        if provider == "cerebras":
+            raise cerebras_client.CerebrasError("bad key")
+        raise rate_limit()
+
+    try:
+        _with_fallback(cerebras_broken)
+    except QuotaExhaustedError:
+        pass
+    check("a broken Cerebras key is skipped, not fatal", "cerebras" in calls and calls.count("groq") == 2)
+
+    # --- Cerebras verdict parsing (HTTP mocked) ---
+    payload = '{"shark":"Meera","stance":"PASS","offer":null,"reasoning":"No moat."}'
+    real_post = httpx.post
+    httpx.post = lambda *a, **k: httpx.Response(
+        200, json={"choices": [{"message": {"content": payload}}]}, request=httpx.Request("POST", "http://x"))
+    try:
+        cv = cerebras_client.verdict("p")
+    finally:
+        httpx.post = real_post
+    check("Cerebras verdict parses into a Verdict", cv.shark == "Meera" and cv.offer is None)
+    check("verdict schema is strict-mode compatible",
+          cerebras_client.VERDICT_SCHEMA["additionalProperties"] is False
+          and set(cerebras_client.VERDICT_SCHEMA["required"]) == set(cerebras_client.VERDICT_SCHEMA["properties"]))
+    panel._cooldown_until.clear()
+    os.environ.pop("CEREBRAS_API_KEY", None)
+    panel.MODEL = real_model
 
     print("\n✅ All offline tests passed.")
 

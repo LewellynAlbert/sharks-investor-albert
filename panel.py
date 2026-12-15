@@ -22,6 +22,7 @@ import groq
 from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, END
 
+import cerebras_client
 from schema import Verdict
 from sharks import SHARKS, HOST
 
@@ -31,19 +32,30 @@ load_dotenv(find_dotenv(usecwd=True))
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
-# Fallback chain: if the primary model's daily quota is used up (HTTP 429), the app
-# switches to the next model, which has its own separate quota on Groq.
-FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
-MODELS = tuple(dict.fromkeys([MODEL, *FALLBACK_MODELS]))  # ordered, de-duplicated
-COOLDOWN_SECONDS = 600  # skip a rate-limited model for 10 min instead of re-hitting it
-_cooldown_until: dict[str, float] = {}
+# Fallback chain. If a backend's quota is used up (HTTP 429) the app moves to the next one:
+#   1. Groq with GROQ_MODEL   2. Cerebras gpt-oss-120b (only if CEREBRAS_API_KEY is set,
+#   a separate account with a separate quota)   3. Groq gpt-oss-120b (its own Groq quota).
+GROQ_FALLBACK_MODEL = "openai/gpt-oss-120b"
+COOLDOWN_SECONDS = 600  # skip a rate-limited backend for 10 min instead of re-hitting it
+_cooldown_until: dict[tuple[str, str], float] = {}
+RATE_LIMIT_ERRORS = (groq.RateLimitError, cerebras_client.CerebrasRateLimitError)
+
+
+def _backends() -> list[tuple[str, str]]:
+    """Ordered, de-duplicated (provider, model) pairs. Evaluated per call so a secret
+    added later is picked up without a code change."""
+    chain = [("groq", MODEL)]
+    if cerebras_client.is_configured():
+        chain.append(("cerebras", cerebras_client.MODEL))
+    chain.append(("groq", GROQ_FALLBACK_MODEL))
+    return list(dict.fromkeys(chain))
 
 
 class QuotaExhaustedError(Exception):
-    """Every model in MODELS is rate-limited. The message is safe to show to users."""
+    """Every backend is rate-limited. The message is safe to show to users."""
 
 
-def _retry_hint(err: groq.RateLimitError) -> str:
+def _retry_hint(err: Exception) -> str:
     m = re.search(r"try again in ([0-9hms.]+)", str(err))
     return f" Please try again in about {m.group(1)}." if m else " Please try again later."
 
@@ -60,16 +72,20 @@ def _llm(temperature: float = 0.4, model: str | None = None) -> ChatGroq:
 
 
 def _with_fallback(call):
-    """Run call(model) on each model in turn, skipping ones that are rate-limited."""
+    """Run call(provider, model) on each backend in turn, skipping rate-limited ones."""
     last_err = None
-    for model in MODELS:
-        if _cooldown_until.get(model, 0) > time.time():
+    for backend in _backends():
+        if _cooldown_until.get(backend, 0) > time.time():
             continue
         try:
-            return call(model)
-        except groq.RateLimitError as err:
-            _cooldown_until[model] = time.time() + COOLDOWN_SECONDS
+            return call(*backend)
+        except RATE_LIMIT_ERRORS as err:
+            _cooldown_until[backend] = time.time() + COOLDOWN_SECONDS
             last_err = err
+        except cerebras_client.CerebrasError:
+            # Cerebras is only a fallback: a broken/misconfigured key must not mask the
+            # real (Groq) error, so just move on to the next backend.
+            _cooldown_until[backend] = time.time() + COOLDOWN_SECONDS
     hint = _retry_hint(last_err) if last_err else " Please try again later."
     raise QuotaExhaustedError("The AI service's daily request limit has been reached." + hint) from last_err
 
@@ -109,10 +125,12 @@ def _recover_verdict(err: groq.BadRequestError):
 
 
 def _invoke_verdict(prompt: str) -> Verdict:
-    """Call the model for a structured Verdict. On the intermittent json_validate_failed
-    400, first try to recover the verdict from the rejected text, then retry. A 429 on one
-    model falls through to the next model (see _with_fallback)."""
-    def call(model: str) -> Verdict:
+    """Call the model for a structured Verdict. On the intermittent Groq json_validate_failed
+    400, first try to recover the verdict from the rejected text, then retry. A 429 moves on
+    to the next backend (see _with_fallback)."""
+    def call(provider: str, model: str) -> Verdict:
+        if provider == "cerebras":
+            return cerebras_client.verdict(prompt)
         chain = _llm(model=model).with_structured_output(Verdict, method="json_schema", strict=True)
         for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
             try:
@@ -151,7 +169,11 @@ def _host(state: State) -> dict:
     prompt = (HOST + "\n\nThe pitch:\n" + state["pitch"]
               + "\n\nThe panel's final verdicts:\n" + _format(state["final"])
               + "\n\nGive your wrap-up.")
-    return {"summary": _with_fallback(lambda m: _llm(0.5, m).invoke(prompt).content)}
+    def call(provider: str, model: str) -> str:
+        if provider == "cerebras":
+            return cerebras_client.text(prompt)
+        return _llm(0.5, model).invoke(prompt).content
+    return {"summary": _with_fallback(call)}
 
 
 def build_panel(sharks=None):
